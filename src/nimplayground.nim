@@ -7,8 +7,7 @@ import strutils
 import times
 import tables
 import db_connector/db_sqlite
-import std/[locks, sequtils, sysrand, base64]
-import taskpools
+import std/[locks, sequtils, sysrand, base64, atomics]
 import nimcrypto/[hash, sha2]
 
 const
@@ -48,12 +47,23 @@ type
     output: string
     exitCode: int
 
-  # Fixed-size mirror of RunResult: taskpools Flowvars only carry types that
-  # support copyMem, so results cross threads in this buffer.
+  # Fixed-size mirror of RunResult so results cross threads as plain bytes,
+  # never as GC-managed strings.
   RunResultMsg = object
     exitCode: int32
     outputLen: int32
     output: array[MaxOutputBytes + 512, char]
+
+  # Shared-memory job slot for one execution thread. Everything is plain data:
+  # the async handler owns the allocation, the thread only writes msg and done.
+  ExecJob = object
+    thread: Thread[ptr ExecJob]
+    done: Atomic[bool]
+    codeLen: int32
+    langLen: int32
+    code: array[MaxCodeBytes, char]
+    lang: array[64, char]
+    msg: RunResultMsg
 
 var
   execLock: Lock
@@ -64,7 +74,6 @@ var
   lastRateSweep: float
   indexHtml: string
   cspHeader: string
-  execPool: Taskpool
   runtimeStatusLock: Lock
   runtimeCheckedAt: float
   runtimeStatusOk: bool
@@ -546,6 +555,16 @@ proc runCodeWorker(code, language: string): RunResultMsg {.gcsafe, raises: [].} 
   except CatchableError:
     result = toMsg(RunResult(output: "[Error] Internal execution failure.", exitCode: 1))
 
+proc execJobProc(job: ptr ExecJob) {.thread.} =
+  var code = newString(job.codeLen)
+  if job.codeLen > 0:
+    copyMem(addr code[0], addr job.code[0], job.codeLen)
+  var language = newString(job.langLen)
+  if job.langLen > 0:
+    copyMem(addr language[0], addr job.lang[0], job.langLen)
+  job.msg = runCodeWorker(code, language)
+  job.done.store(true, moRelease)
+
 proc parsePayload(body: string; code, language: var string): bool =
   try:
     let bodyNode = parseJson(body)
@@ -698,12 +717,23 @@ proc runCode(ctx: Context) {.async.} =
     return
 
   try:
-    var fv: Flowvar[RunResultMsg]
-    {.cast(gcsafe).}:
-      fv = execPool.spawn runCodeWorker(code, language)
-    while not fv.isReady():
+    let job = cast[ptr ExecJob](allocShared0(sizeof(ExecJob)))
+    job.codeLen = int32(min(code.len, MaxCodeBytes))
+    if job.codeLen > 0:
+      copyMem(addr job.code[0], unsafeAddr code[0], job.codeLen)
+    job.langLen = int32(min(language.len, job.lang.len))
+    if job.langLen > 0:
+      copyMem(addr job.lang[0], unsafeAddr language[0], job.langLen)
+    try:
+      createThread(job.thread, execJobProc, job)
+    except CatchableError:
+      deallocShared(job)
+      raise
+    while not job.done.load(moAcquire):
       await sleepAsync(20)
-    let execResult = toRunResult(sync(fv))
+    joinThread(job.thread)
+    let execResult = toRunResult(job.msg)
+    deallocShared(job)
     if execResult.exitCode == 429:
       var response = errorResponse(execResult.output, Http429)
       response.headers["Retry-After"] = "5"
@@ -731,7 +761,6 @@ cleanupStaleSandboxes()
 initDb()
 indexHtml = readFile("public/index.html")
 cspHeader = buildCsp(indexHtml)
-execPool = Taskpool.new(numThreads = MaxConcurrentExecutions + 2)
 
 let settings = newSettings(address = "127.0.0.1", port = readPort(), debug = false)
 var app = newApp(settings = settings)

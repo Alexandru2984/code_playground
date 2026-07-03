@@ -1,177 +1,129 @@
-# Nim Live Code Playground
+# Live Code Playground
 
-A small production-deployed code playground for `nim.micutu.com`, built with Nim and Prologue.
+[![CI](https://github.com/Alexandru2984/code_playground/actions/workflows/ci.yml/badge.svg)](https://github.com/Alexandru2984/code_playground/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-The service accepts short snippets, runs them in isolated Docker containers through gVisor `runsc`, and returns bounded output. It is designed for hobby/public use with a conservative sandbox profile, not for executing trusted private workloads.
+**Live demo: [nim.micutu.com](https://nim.micutu.com)**
 
-## Supported Languages
+A production-deployed playground that runs untrusted code from strangers on
+the public internet — and treats that as the security problem it is. Written
+in Nim with [Prologue](https://github.com/planety/prologue); every run happens
+in a fresh, throwaway Docker container under the
+[gVisor](https://gvisor.dev/) user-space kernel.
 
-- Python 3.13
-- JavaScript / Node.js 24
-- Ruby 3.4
-- PHP 8.4
-- Lua 5.4
-- Perl 5.40
-- C / GCC 14
-- C++ / GCC 14
-- Rust
-- Go 1.25
-- Java 25
-- Nim 2.2
-- Python DS image with NumPy
-- C++ Drogon image
+- 14 languages, from Python to Rust, including compiled ones
+- CodeMirror 6 editor with syntax highlighting (Ctrl+Enter to run)
+- shareable snippet links with a 30-day TTL
+- execution time and exit code reported per run
+- structured JSON logs and live counters on `/healthz`
 
-## Security Model
+## Architecture
 
-Each run uses a fresh `nim_pg_*` container with:
+```
+Browser
+   │ HTTPS
+   ▼
+Cloudflare ──► Nginx  (TLS, origin guard, request limits, security headers)
+                 │ proxy_pass 127.0.0.1:8888
+                 ▼
+        Nim / Prologue service
+        · per-IP rate limiting on every endpoint
+        · CSP computed from the served HTML at startup
+          (script hashes + per-request style nonce)
+        · SQLite snippet store (capped, purged hourly)
+        · structured JSON logging
+                 │ one dedicated thread per execution
+                 ▼
+        docker run --runtime runsc          (fresh container per run)
+        · gVisor user-space kernel          · --network none
+        · read-only rootfs, source ro       · cap-drop ALL, no-new-privileges
+        · memory / CPU / PID / fd limits    · output capped at 64 KB
+        · wall-clock timeout                · deterministic cleanup
+```
 
-- gVisor `runsc` runtime
-- no outbound network
-- read-only root filesystem
-- source mounted read-only
-- tmpfs for `/tmp` and `/run`
-- dropped Linux capabilities
-- `no-new-privileges`
-- AppArmor `docker-default`
-- memory, CPU, PID, file descriptor, timeout, input, and output limits
-- deterministic cleanup of containers and sandbox directories
+The web process binds to `127.0.0.1` only and is reachable exclusively through
+the proxy chain. The systemd unit adds another hardening layer
+(`ProtectSystem=strict`, `IPAddressDeny=any` + localhost allow,
+`MemoryDenyWriteExecute`, capability bounding set cleared).
 
-The web process itself binds to `127.0.0.1` and is intended to be exposed through Nginx/Cloudflare only. On this VPS, Nginx also enforces request limits, security headers, CSP, HSTS, and origin-guard checks for Cloudflare traffic.
+Known limitation, by design at this scale: the web process and the Docker
+daemon share one host. A stronger split would move execution to a dedicated
+runner VM.
 
-Rate limiting is keyed to the `X-Real-IP` header only. Nginx must set `proxy_set_header X-Real-IP $remote_addr;` on the proxied location (combined with Cloudflare `set_real_ip_from` rules so `$remote_addr` is the real client address). Client-supplied `X-Forwarded-For` is deliberately ignored. All endpoints are rate limited, snippet storage is capped at 20k rows, and expired snippets are purged hourly.
+## Supported languages
 
-Known limitation: the service still needs Docker access through the dedicated `nimplayground` system user. For stronger isolation, split execution into a separate runner VM/VPS or a minimal local runner process that owns Docker access.
+| Interpreted | Compiled | Pre-baked images |
+|---|---|---|
+| Python 3.13 | C / C++ (GCC 14) | Python DS (NumPy, pandas, matplotlib) |
+| JavaScript (Node 24) | Rust | C++ Drogon framework |
+| Ruby 3.4 | Go 1.25 | |
+| PHP 8.4 | Java 25 | |
+| Lua 5.4, Perl 5.40 | Nim 2.2 | |
 
-## Runtime State
+## API
 
-Runtime files are intentionally ignored by Git:
+```sh
+curl -X POST https://nim.micutu.com/run \
+  -H 'Content-Type: application/json' \
+  --data '{"code":"print(\"hi\")","language":"python"}'
+# {"output":"hi\n","exitCode":0,"durationMs":842}
+```
 
-- `data/snippets.db`
-- `sandbox/`
-- local build binaries
-- local `.env` files
+| Endpoint | Description |
+|---|---|
+| `POST /run` | Execute `{code, language}`, returns `{output, exitCode, durationMs}` |
+| `POST /snippet` | Save a snippet, returns `{id}` (30-day TTL) |
+| `GET /snippet/{id}` | Fetch a saved snippet |
+| `GET /healthz` | Sandbox readiness, limits, active/total run counters |
 
-The service only reads and writes `data/snippets.db`; a legacy `snippets.db` at the repository root is ignored and can be deleted.
+All endpoints are rate limited per client IP; code and output are capped at
+64 KB.
 
 ## Development
 
-Build the app:
+```sh
+nimble build -d:release          # server binary
+nim c -d:release tests/test_api.nim
+```
+
+The test suite runs against a live listener and asserts actual security
+properties — outbound network blocked, root filesystem read-only, gVisor
+runtime active (via `docker inspect`), containers cleaned up:
 
 ```sh
-nimble build -d:release
+BASE_URL=http://127.0.0.1:8888 ./tests/test_api
 ```
 
-Run the API/security test suite against the local production listener:
+`TEST_FAST=1` skips the tests that need gVisor or multi-hundred-MB images;
+that is what CI runs on every push, executing real code in real containers
+against plain runc.
+
+The editor bundle (`public/editor.js`) is built from `frontend/` — no Node
+required on the host:
 
 ```sh
-nim c -r -d:release tests/test_api.nim
+docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$PWD":/repo -w /repo/frontend node:24-alpine \
+  sh -c "npm install && npm run build"
 ```
 
-Build local helper images:
+## Observability
+
+The service emits one JSON object per line to stdout (captured by journald):
 
 ```sh
-docker build -t python-ds -f Dockerfile.python-ds .
-docker build -t cpp-drogon -f Dockerfile.cpp-drogon .
-docker build -t lua-playground -f Dockerfile.lua .
+journalctl -u nimplayground -o cat | jq 'select(.event == "run")'
 ```
 
-Pre-pull official runtime images before production tests or deploys. Pulling
-during `/run` counts against each language timeout and can make the first user
-request fail even when the sandbox itself is healthy:
+Events: `startup`, `run` (language, duration, exit code, output size),
+`snippet_saved`, `snippets_purged`, `rate_limited`.
 
-```sh
-docker pull python:3.13-alpine
-docker pull node:24-alpine
-docker pull ruby:3.4-alpine
-docker pull php:8.4-cli-alpine
-docker pull perl:5.40-slim
-docker pull gcc:14
-docker pull rust:1-alpine
-docker pull golang:1.25-alpine
-docker pull eclipse-temurin:25-jdk-alpine
-docker pull nimlang/nim:2.2.4-alpine
-```
+## Deployment
 
-## Deployment Notes
+Operational details — systemd, gVisor daemon config, Nginx header contract,
+image pre-pulling, smoke-test procedure — live in
+[docs/DEPLOY.md](docs/DEPLOY.md).
 
-The current production service is managed by systemd as `nimplayground`.
+## License
 
-Common checks:
-
-```sh
-systemctl status nimplayground
-journalctl -u nimplayground -n 100 --no-pager
-docker ps -a --filter name=nim_pg_
-```
-
-The Docker daemon must expose a `runsc` runtime. On Ubuntu hosts with the
-`runsc` package installed, `/etc/docker/daemon.json` should keep the normal
-default runtime and add only the sandbox runtime:
-
-```json
-{
-  "ipv6": true,
-  "runtimes": {
-    "runsc": {
-      "path": "/usr/bin/runsc",
-      "runtimeArgs": ["--network=none"]
-    }
-  }
-}
-```
-
-Reload Docker after editing the daemon config:
-
-```sh
-sudo kill -SIGHUP "$(pidof dockerd)"
-docker info --format '{{json .Runtimes}}'
-docker run --rm --runtime runsc --network none --read-only alpine:latest /bin/true
-```
-
-The `runtimeArgs` entry forces gVisor networking off at the runtime layer. The
-application also passes Docker `--network none`; both controls should remain in
-place for public code execution.
-
-The app owns the `Content-Security-Policy` header: it computes the inline
-script/style hashes from `public/index.html` at startup, so the CSP can never
-drift from the served page. The proxied vhost must let it through — do **not**
-hide or re-add `Content-Security-Policy` in Nginx. The remaining public
-security headers stay owned by Nginx, which hides the upstream copies the app
-sends for direct localhost smoke tests:
-
-```nginx
-proxy_hide_header X-Content-Type-Options;
-proxy_hide_header X-Frame-Options;
-proxy_hide_header Referrer-Policy;
-proxy_hide_header Permissions-Policy;
-```
-
-The HTTP-to-HTTPS redirect server should also set the same public security
-headers explicitly. Otherwise it inherits the generic `http {}` defaults from
-`/etc/nginx/nginx.conf`, which can produce different policies on port 80 than
-on the HTTPS vhost.
-
-After changing `public/index.html`, restart the service so it re-reads the
-file and recomputes the CSP hashes.
-
-Before restarting production, smoke-test the new binary on a temporary port:
-
-```sh
-nim c -d:release src/nimplayground.nim
-PORT=8898 SANDBOX_RUNTIME=runsc ./src/nimplayground
-curl -sS http://127.0.0.1:8898/healthz
-curl -sS -X POST http://127.0.0.1:8898/run \
-  -H 'Content-Type: application/json' \
-  --data '{"code":"print(\"hello runsc\")","language":"python"}'
-```
-
-## Configuration
-
-The service reads all configuration from environment variables. The `PORT` variable (default `8888`) must be provided by the environment — set it via systemd `EnvironmentFile=` or by exporting it before running locally:
-
-```sh
-export PORT=8888
-./nimplayground
-```
-
-The `.env` file at the repository root is loaded automatically by systemd via `EnvironmentFile=` in the unit file. It is **not** read by the application itself.
+[MIT](LICENSE)

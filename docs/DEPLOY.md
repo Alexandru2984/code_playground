@@ -1,0 +1,145 @@
+# Deployment Runbook
+
+Production runs on a single VPS: systemd service `nimplayground`, exposed
+through Nginx and Cloudflare at nim.micutu.com.
+
+## Service management
+
+```sh
+systemctl status nimplayground
+journalctl -u nimplayground -n 100 --no-pager
+docker ps -a --filter name=nim_pg_
+```
+
+## Configuration
+
+The service reads all configuration from environment variables (set in the
+systemd unit or an `EnvironmentFile=`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | `8888` | Listen port (binds to 127.0.0.1 only) |
+| `SANDBOX_RUNTIME` | `runsc` | Docker runtime for sandbox containers; set empty to use the daemon default (CI does this) |
+| `SANDBOX_UID` / `SANDBOX_GID` | `997` / `986` | UID/GID the sandboxed process runs as |
+
+Any `.env` file at the repository root is loaded by systemd via
+`EnvironmentFile=`, not by the application itself.
+
+## gVisor runtime
+
+The Docker daemon must expose a `runsc` runtime. On Ubuntu hosts with the
+`runsc` package installed, `/etc/docker/daemon.json` should keep the normal
+default runtime and add only the sandbox runtime:
+
+```json
+{
+  "ipv6": true,
+  "runtimes": {
+    "runsc": {
+      "path": "/usr/bin/runsc",
+      "runtimeArgs": ["--network=none"]
+    }
+  }
+}
+```
+
+Reload Docker after editing the daemon config:
+
+```sh
+sudo kill -SIGHUP "$(pidof dockerd)"
+docker info --format '{{json .Runtimes}}'
+docker run --rm --runtime runsc --network none --read-only alpine:latest /bin/true
+```
+
+The `runtimeArgs` entry forces gVisor networking off at the runtime layer. The
+application also passes Docker `--network none`; both controls should remain in
+place for public code execution.
+
+## Runtime images
+
+Pre-pull official runtime images before production tests or deploys. Pulling
+during `/run` counts against each language timeout and can make the first user
+request fail even when the sandbox itself is healthy:
+
+```sh
+docker pull python:3.13-alpine
+docker pull node:24-alpine
+docker pull ruby:3.4-alpine
+docker pull php:8.4-cli-alpine
+docker pull perl:5.40-slim
+docker pull gcc:14
+docker pull rust:1-alpine
+docker pull golang:1.25-alpine
+docker pull eclipse-temurin:25-jdk-alpine
+docker pull nimlang/nim:2.2.4-alpine
+```
+
+Build the local helper images:
+
+```sh
+docker build -t python-ds -f Dockerfile.python-ds .
+docker build -t cpp-drogon -f Dockerfile.cpp-drogon .
+docker build -t lua-playground -f Dockerfile.lua .
+```
+
+## Nginx
+
+The app owns the `Content-Security-Policy` header: it computes the inline
+script hashes from `public/index.html` at startup and issues a fresh style
+nonce per request, so the CSP can never drift from the served page. The
+proxied vhost must let it through — do **not** hide or re-add
+`Content-Security-Policy` in Nginx. The remaining public security headers stay
+owned by Nginx, which hides the upstream copies the app sends for direct
+localhost smoke tests:
+
+```nginx
+proxy_hide_header X-Content-Type-Options;
+proxy_hide_header X-Frame-Options;
+proxy_hide_header Referrer-Policy;
+proxy_hide_header Permissions-Policy;
+```
+
+Rate limiting is keyed to `X-Real-IP`, so the proxied location must set
+`proxy_set_header X-Real-IP $remote_addr;` combined with Cloudflare
+`set_real_ip_from` rules (`/etc/nginx/conf.d/cloudflare-realip.conf`) so that
+`$remote_addr` is the real client address. Client-supplied `X-Forwarded-For`
+is deliberately ignored by the app.
+
+The HTTP-to-HTTPS redirect server should also set the same public security
+headers explicitly. Otherwise it inherits the generic `http {}` defaults from
+`/etc/nginx/nginx.conf`, which can produce different policies on port 80 than
+on the HTTPS vhost.
+
+## Deploying a new build
+
+After changing `public/index.html` or `public/editor.js`, restart the service
+so it re-reads the files and recomputes the CSP hashes and asset version.
+
+Before restarting production, smoke-test the new binary on a temporary port
+from a scratch directory (so production `data/` and `sandbox/` stay untouched):
+
+```sh
+nimble build -d:release
+cp nimplayground /tmp/stage/ && cp -r public /tmp/stage/ && cd /tmp/stage
+PORT=8898 SANDBOX_RUNTIME=runsc ./nimplayground
+curl -sS http://127.0.0.1:8898/healthz
+curl -sS -X POST http://127.0.0.1:8898/run \
+  -H 'Content-Type: application/json' \
+  --data '{"code":"print(\"hello runsc\")","language":"python"}'
+```
+
+Back up the previous binary as `nimplayground.bak.<UTC timestamp>Z` (the
+pattern is gitignored) before overwriting, then:
+
+```sh
+sudo systemctl restart nimplayground
+```
+
+## Runtime state
+
+Runtime files are intentionally ignored by Git:
+
+- `data/snippets.db` — the only database the service reads and writes
+- `sandbox/` — per-run scratch directories
+- local build binaries and backup binaries
+- local `.env` files

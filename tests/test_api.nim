@@ -5,6 +5,10 @@ import os
 import osproc
 import strutils
 
+# TEST_FAST skips tests that need multi-hundred-MB images or the gVisor
+# runtime, so the suite can run in CI against a plain Docker daemon.
+let fastMode = getEnv("TEST_FAST", "").len > 0
+
 suite "Code Playground - Security & Execution Tests":
   setup:
     let client = newHttpClient()
@@ -19,6 +23,14 @@ suite "Code Playground - Security & Execution Tests":
     check res.headers.hasKey("X-Content-Type-Options")
     check res.headers["X-Content-Type-Options"] == "nosniff"
     check res.headers.hasKey("Content-Security-Policy")
+    check res.headers["Content-Security-Policy", 0].contains("'nonce-")
+    check res.body.contains("/assets/editor.js")
+
+  test "GET /assets/editor.js serves the editor bundle":
+    let res = client.request(baseUrl & "/assets/editor.js", HttpGet)
+    check res.code == Http200
+    check res.headers["Content-Type", 0].contains("javascript")
+    check res.body.contains("PlaygroundEditor")
 
   test "GET /healthz exposes sandbox readiness without secrets":
     let res = client.request(baseUrl & "/healthz", HttpGet)
@@ -87,14 +99,17 @@ suite "Code Playground - Security & Execution Tests":
     check parseJson(res.body){"output"}.getStr().contains("Secure PHP")
 
   test "POST /run executes Lua code":
-    let body = %*{
-      "code": "print('Secure Lua')",
-      "language": "lua"
-    }
-    client.headers = newHttpHeaders({"Content-Type": "application/json"})
-    let res = client.request(baseUrl & "/run", HttpPost, body = $body)
-    check res.code == Http200
-    check parseJson(res.body){"output"}.getStr().contains("Secure Lua")
+    if fastMode:
+      skip()
+    else:
+      let body = %*{
+        "code": "print('Secure Lua')",
+        "language": "lua"
+      }
+      client.headers = newHttpHeaders({"Content-Type": "application/json"})
+      let res = client.request(baseUrl & "/run", HttpPost, body = $body)
+      check res.code == Http200
+      check parseJson(res.body){"output"}.getStr().contains("Secure Lua")
 
   test "POST /run executes Perl code":
     let body = %*{
@@ -173,28 +188,31 @@ suite "Code Playground - Security & Execution Tests":
     check not output.contains("ROOT_WRITABLE")
 
   test "POST /run containers use runsc and hardened Docker options":
-    let body = """{"code":"import time\ntime.sleep(5)\nprint('runtime-visible')","language":"python"}"""
-    let p = startProcess("curl", args = [
-      "-s", "--max-time", "15",
-      "-X", "POST", baseUrl & "/run",
-      "-H", "Content-Type: application/json",
-      "--data", body
-    ], options = {poUsePath, poStdErrToStdOut})
-    var inspectOut = ""
-    var inspectCode = 1
-    for _ in 0 ..< 20:
-      sleep(250)
-      (inspectOut, inspectCode) = execCmdEx("docker ps -q --filter name=nim_pg_ | xargs -r docker inspect --format '{{.HostConfig.Runtime}} {{.HostConfig.NetworkMode}} {{range .HostConfig.SecurityOpt}}{{.}} {{end}}'")
-      if inspectOut.contains("runsc"):
-        break
-    check inspectCode == 0
-    check inspectOut.contains("runsc")
-    check inspectOut.contains("none")
-    check inspectOut.contains("no-new-privileges")
-    check inspectOut.contains("apparmor=docker-default")
-    if p.running():
-      discard p.waitForExit()
-    p.close()
+    if fastMode:
+      skip()
+    else:
+      let body = """{"code":"import time\ntime.sleep(5)\nprint('runtime-visible')","language":"python"}"""
+      let p = startProcess("curl", args = [
+        "-s", "--max-time", "15",
+        "-X", "POST", baseUrl & "/run",
+        "-H", "Content-Type: application/json",
+        "--data", body
+      ], options = {poUsePath, poStdErrToStdOut})
+      var inspectOut = ""
+      var inspectCode = 1
+      for _ in 0 ..< 20:
+        sleep(250)
+        (inspectOut, inspectCode) = execCmdEx("docker ps -q --filter name=nim_pg_ | xargs -r docker inspect --format '{{.HostConfig.Runtime}} {{.HostConfig.NetworkMode}} {{range .HostConfig.SecurityOpt}}{{.}} {{end}}'")
+        if inspectOut.contains("runsc"):
+          break
+      check inspectCode == 0
+      check inspectOut.contains("runsc")
+      check inspectOut.contains("none")
+      check inspectOut.contains("no-new-privileges")
+      check inspectOut.contains("apparmor=docker-default")
+      if p.running():
+        discard p.waitForExit()
+      p.close()
 
   test "POST /run cleans up sandbox containers":
     let (containers, exitCode) = execCmdEx("docker ps -a --filter name=nim_pg_ --format '{{.ID}}'")
@@ -236,71 +254,92 @@ suite "Code Playground - Security & Execution Tests":
     check res.code == Http413
 
   test "POST /run executes C++ code":
-    let body = %*{
-      "code": "#include <iostream>\nint main() { std::cout << \"Secure C++\\n\"; return 0; }",
-      "language": "cpp"
-    }
-    client.headers = newHttpHeaders({"Content-Type": "application/json"})
-    let res = client.request(baseUrl & "/run", HttpPost, body = $body)
-    check res.code == Http200
-    check parseJson(res.body){"output"}.getStr().contains("Secure C++")
+    if fastMode:
+      skip()
+    else:
+      let body = %*{
+        "code": "#include <iostream>\nint main() { std::cout << \"Secure C++\\n\"; return 0; }",
+        "language": "cpp"
+      }
+      client.headers = newHttpHeaders({"Content-Type": "application/json"})
+      let res = client.request(baseUrl & "/run", HttpPost, body = $body)
+      check res.code == Http200
+      check parseJson(res.body){"output"}.getStr().contains("Secure C++")
 
   test "POST /run executes Rust code":
-    let body = %*{
-      "code": "fn main() { println!(\"Secure Rust\"); }",
-      "language": "rust"
-    }
-    client.headers = newHttpHeaders({"Content-Type": "application/json"})
-    let res = client.request(baseUrl & "/run", HttpPost, body = $body)
-    check res.code == Http200
-    check parseJson(res.body){"output"}.getStr().contains("Secure Rust")
+    if fastMode:
+      skip()
+    else:
+      let body = %*{
+        "code": "fn main() { println!(\"Secure Rust\"); }",
+        "language": "rust"
+      }
+      client.headers = newHttpHeaders({"Content-Type": "application/json"})
+      let res = client.request(baseUrl & "/run", HttpPost, body = $body)
+      check res.code == Http200
+      check parseJson(res.body){"output"}.getStr().contains("Secure Rust")
 
   test "POST /run executes Go code":
-    let body = %*{
-      "code": "package main\nimport \"fmt\"\nfunc main() { fmt.Println(\"Secure Go\") }",
-      "language": "go"
-    }
-    client.headers = newHttpHeaders({"Content-Type": "application/json"})
-    let res = client.request(baseUrl & "/run", HttpPost, body = $body)
-    check res.code == Http200
-    check parseJson(res.body){"output"}.getStr().contains("Secure Go")
+    if fastMode:
+      skip()
+    else:
+      let body = %*{
+        "code": "package main\nimport \"fmt\"\nfunc main() { fmt.Println(\"Secure Go\") }",
+        "language": "go"
+      }
+      client.headers = newHttpHeaders({"Content-Type": "application/json"})
+      let res = client.request(baseUrl & "/run", HttpPost, body = $body)
+      check res.code == Http200
+      check parseJson(res.body){"output"}.getStr().contains("Secure Go")
 
   test "POST /run executes Java code":
-    let body = %*{
-      "code": "public class Snippet { public static void main(String[] args) { System.out.println(\"Secure Java\"); } }",
-      "language": "java"
-    }
-    client.headers = newHttpHeaders({"Content-Type": "application/json"})
-    let res = client.request(baseUrl & "/run", HttpPost, body = $body)
-    check res.code == Http200
-    check parseJson(res.body){"output"}.getStr().contains("Secure Java")
+    if fastMode:
+      skip()
+    else:
+      let body = %*{
+        "code": "public class Snippet { public static void main(String[] args) { System.out.println(\"Secure Java\"); } }",
+        "language": "java"
+      }
+      client.headers = newHttpHeaders({"Content-Type": "application/json"})
+      let res = client.request(baseUrl & "/run", HttpPost, body = $body)
+      check res.code == Http200
+      check parseJson(res.body){"output"}.getStr().contains("Secure Java")
 
   test "POST /run executes Nim code":
-    let body = %*{
-      "code": "echo \"Secure Nim\"",
-      "language": "nim"
-    }
-    client.headers = newHttpHeaders({"Content-Type": "application/json"})
-    let res = client.request(baseUrl & "/run", HttpPost, body = $body)
-    check res.code == Http200
-    check parseJson(res.body){"output"}.getStr().contains("Secure Nim")
+    if fastMode:
+      skip()
+    else:
+      let body = %*{
+        "code": "echo \"Secure Nim\"",
+        "language": "nim"
+      }
+      client.headers = newHttpHeaders({"Content-Type": "application/json"})
+      let res = client.request(baseUrl & "/run", HttpPost, body = $body)
+      check res.code == Http200
+      check parseJson(res.body){"output"}.getStr().contains("Secure Nim")
 
   test "POST /run executes pre-baked Python Data Science code (Numpy)":
-    let body = %*{
-      "code": "import numpy as np\nprint(f\"Numpy {np.array([1]).sum()}\")",
-      "language": "python-ds"
-    }
-    client.headers = newHttpHeaders({"Content-Type": "application/json"})
-    let res = client.request(baseUrl & "/run", HttpPost, body = $body)
-    check res.code == Http200
-    check parseJson(res.body){"output"}.getStr().contains("Numpy 1")
+    if fastMode:
+      skip()
+    else:
+      let body = %*{
+        "code": "import numpy as np\nprint(f\"Numpy {np.array([1]).sum()}\")",
+        "language": "python-ds"
+      }
+      client.headers = newHttpHeaders({"Content-Type": "application/json"})
+      let res = client.request(baseUrl & "/run", HttpPost, body = $body)
+      check res.code == Http200
+      check parseJson(res.body){"output"}.getStr().contains("Numpy 1")
 
   test "POST /run executes pre-baked C++ Drogon Framework code":
-    let body = %*{
-      "code": "#include <drogon/drogon.h>\n#include <iostream>\nint main() { std::cout << \"Secure Drogon\\n\"; return 0; }",
-      "language": "cpp-drogon"
-    }
-    client.headers = newHttpHeaders({"Content-Type": "application/json"})
-    let res = client.request(baseUrl & "/run", HttpPost, body = $body)
-    check res.code == Http200
-    check parseJson(res.body){"output"}.getStr().contains("Secure Drogon")
+    if fastMode:
+      skip()
+    else:
+      let body = %*{
+        "code": "#include <drogon/drogon.h>\n#include <iostream>\nint main() { std::cout << \"Secure Drogon\\n\"; return 0; }",
+        "language": "cpp-drogon"
+      }
+      client.headers = newHttpHeaders({"Content-Type": "application/json"})
+      let res = client.request(baseUrl & "/run", HttpPost, body = $body)
+      check res.code == Http200
+      check parseJson(res.body){"output"}.getStr().contains("Secure Drogon")

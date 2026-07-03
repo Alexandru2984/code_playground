@@ -28,3 +28,6 @@
 *.swp
 *.swo
 *~
+
+# Frontend build
+/frontend/node_modules/

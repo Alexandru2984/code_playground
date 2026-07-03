@@ -1,0 +1,25 @@
+{
+  "name": "nimplayground-editor",
+  "private": true,
+  "description": "CodeMirror 6 editor bundle for the playground frontend",
+  "scripts": {
+    "build": "esbuild entry.js --bundle --minify --format=iife --global-name=PlaygroundEditor --outfile=../public/editor.js"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6",
+    "@codemirror/lang-cpp": "^6",
+    "@codemirror/lang-go": "^6",
+    "@codemirror/lang-java": "^6",
+    "@codemirror/lang-javascript": "^6",
+    "@codemirror/lang-php": "^6",
+    "@codemirror/lang-python": "^6",
+    "@codemirror/lang-rust": "^6",
+    "@codemirror/language": "^6",
+    "@codemirror/legacy-modes": "^6",
+    "@codemirror/state": "^6",
+    "@codemirror/theme-one-dark": "^6",
+    "@codemirror/view": "^6",
+    "codemirror": "^6",
+    "esbuild": "^0.25"
+  }
+}

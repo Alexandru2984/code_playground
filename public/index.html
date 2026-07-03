@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Live Code Playground</title>
-    <style>
+    <style nonce="__CSP_NONCE__">
         :root {
             --bg: #07100d;
             --panel: #101a16;
@@ -166,6 +166,30 @@
             color: #bde7ff;
         }
 
+        .cm-host {
+            display: none;
+            min-height: 0;
+            overflow: hidden;
+        }
+
+        .cm-host .cm-editor {
+            height: 100%;
+            background: var(--code);
+        }
+
+        .cm-host .cm-editor.cm-focused {
+            outline: none;
+        }
+
+        .cm-host .cm-scroller {
+            font: 14px/1.55 "Iosevka", "Cascadia Code", "Fira Code", Consolas, monospace;
+        }
+
+        .cm-host .cm-gutters {
+            background: var(--code);
+            border-right: 1px solid var(--border);
+        }
+
         .status {
             color: var(--muted);
         }
@@ -257,6 +281,7 @@
                     <span id="bytes">0 / 65536 bytes</span>
                 </div>
                 <textarea id="editor" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+                <div id="cmHost" class="cm-host" aria-label="Code editor"></div>
             </div>
             <div class="pane">
                 <div class="pane-header">
@@ -268,6 +293,7 @@
         </section>
     </main>
 
+    <script src="/assets/editor.js?v=__EDITOR_V__"></script>
     <script>
         const maxBytes = 65536;
         const snippets = {
@@ -287,7 +313,8 @@
             'cpp-drogon': '#include <drogon/drogon.h>\n#include <iostream>\n\nint main() {\n    std::cout << "Drogon headers available.\\n";\n    return 0;\n}'
         };
 
-        const editor = document.getElementById('editor');
+        const textarea = document.getElementById('editor');
+        const cmHost = document.getElementById('cmHost');
         const language = document.getElementById('language');
         const runBtn = document.getElementById('runBtn');
         const shareBtn = document.getElementById('shareBtn');
@@ -295,12 +322,34 @@
         const state = document.getElementById('state');
         const bytes = document.getElementById('bytes');
 
+        let cm = null;
+        if (window.PlaygroundEditor) {
+            const styleNonce = document.querySelector('style').nonce || '';
+            cm = PlaygroundEditor.create(cmHost, {
+                doc: '',
+                language: language.value,
+                onChange: () => updateBytes(),
+                cspNonce: styleNonce
+            });
+            textarea.style.display = 'none';
+            cmHost.style.display = 'block';
+        }
+
+        function getCode() {
+            return cm ? cm.getValue() : textarea.value;
+        }
+
+        function setCode(value) {
+            if (cm) cm.setValue(value); else textarea.value = value;
+            updateBytes();
+        }
+
         function byteLength(value) {
             return new TextEncoder().encode(value).length;
         }
 
         function updateBytes() {
-            const used = byteLength(editor.value);
+            const used = byteLength(getCode());
             bytes.textContent = `${used} / ${maxBytes} bytes`;
             bytes.className = used > maxBytes ? 'error' : '';
         }
@@ -312,28 +361,35 @@
         }
 
         function currentPayload() {
-            return { code: editor.value, language: language.value };
+            return { code: getCode(), language: language.value };
         }
 
         language.addEventListener('change', () => {
-            if (!editor.value.trim() || Object.values(snippets).includes(editor.value)) {
-                editor.value = snippets[language.value] || '';
-                updateBytes();
+            if (cm) cm.setLanguage(language.value);
+            if (!getCode().trim() || Object.values(snippets).includes(getCode())) {
+                setCode(snippets[language.value] || '');
             }
         });
 
-        editor.addEventListener('input', updateBytes);
+        textarea.addEventListener('input', updateBytes);
 
-        editor.addEventListener('keydown', (event) => {
+        textarea.addEventListener('keydown', (event) => {
             if (event.key === 'Tab') {
                 event.preventDefault();
-                const start = editor.selectionStart;
-                const end = editor.selectionEnd;
-                editor.value = editor.value.slice(0, start) + '    ' + editor.value.slice(end);
-                editor.selectionStart = editor.selectionEnd = start + 4;
+                const start = textarea.selectionStart;
+                const end = textarea.selectionEnd;
+                textarea.value = textarea.value.slice(0, start) + '    ' + textarea.value.slice(end);
+                textarea.selectionStart = textarea.selectionEnd = start + 4;
                 updateBytes();
             }
         });
+
+        document.addEventListener('keydown', (event) => {
+            if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                event.preventDefault();
+                if (!runBtn.disabled) runBtn.click();
+            }
+        }, true);
 
         runBtn.addEventListener('click', async () => {
             const payload = currentPayload();
@@ -358,11 +414,12 @@
                     text += '\n[Hint] The Java entry class must be named Snippet: public class Snippet { ... }';
                 }
                 setOutput(text, data.exitCode !== 0);
+                state.textContent = `exit ${data.exitCode} · ${(data.durationMs / 1000).toFixed(2)}s`;
             } catch (err) {
                 setOutput(`Execution failed: ${err.message}`, true);
+                state.textContent = 'Failed';
             } finally {
                 runBtn.disabled = false;
-                state.textContent = 'Idle';
             }
         });
 
@@ -407,15 +464,14 @@
             const validLangs = Array.from(language.options).map(o => o.value);
             if (!validLangs.includes(data.language)) return false;
             language.value = data.language;
-            editor.value = data.code;
-            updateBytes();
+            if (cm) cm.setLanguage(data.language);
+            setCode(data.code);
             return true;
         }
 
         (async () => {
             if (!(await loadSnippet())) {
-                editor.value = snippets.python;
-                updateBytes();
+                setCode(snippets.python);
             }
         })();
     </script>

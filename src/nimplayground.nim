@@ -73,6 +73,7 @@ var
   requestWindows: Table[string, seq[float]]
   lastRateSweep: float
   indexHtml: string
+  editorJs: string
   cspHeader: string
   runtimeStatusLock: Lock
   runtimeCheckedAt: float
@@ -134,39 +135,43 @@ proc isHexId(id: string): bool =
     if ch notin {'0'..'9', 'a'..'f'}:
       return false
 
-proc inlineContentHash(html, tag: string): string =
-  # CSP hash for the first inline <script>/<style> block, matching what the
-  # browser hashes: the exact bytes between the tags.
-  let openIdx = html.find("<" & tag)
-  if openIdx < 0:
-    return ""
-  let contentStart = html.find('>', openIdx)
-  if contentStart < 0:
-    return ""
-  let closeIdx = html.find("</" & tag & ">", contentStart)
-  if closeIdx < 0:
-    return ""
-  let content = html[contentStart + 1 ..< closeIdx]
-  "'sha256-" & base64.encode(sha256.digest(content).data) & "'"
+proc inlineContentHashes(html, tag: string): seq[string] =
+  # CSP hashes for every non-empty inline <script>/<style> block, matching
+  # what the browser hashes: the exact bytes between the tags.
+  var searchFrom = 0
+  while true:
+    let openIdx = html.find("<" & tag, searchFrom)
+    if openIdx < 0:
+      break
+    let contentStart = html.find('>', openIdx)
+    if contentStart < 0:
+      break
+    let closeIdx = html.find("</" & tag & ">", contentStart)
+    if closeIdx < 0:
+      break
+    let content = html[contentStart + 1 ..< closeIdx]
+    if content.len > 0:
+      result.add("'sha256-" & base64.encode(sha256.digest(content).data) & "'")
+    searchFrom = closeIdx + 1
 
 proc buildCsp(html: string): string =
-  let scriptHash = inlineContentHash(html, "script")
-  let styleHash = inlineContentHash(html, "style")
+  # Inline scripts are allowed by hash; styles by a per-request nonce, because
+  # CodeMirror injects its own <style> elements at runtime (the nonce is also
+  # set on the static <style> block and forwarded to CodeMirror).
   result = "default-src 'none'"
-  result &= "; script-src 'self'" & (if scriptHash.len > 0: " " & scriptHash else: "")
-  result &= "; style-src 'self'" & (if styleHash.len > 0: " " & styleHash else: "")
+  result &= "; script-src 'self'"
+  for hash in inlineContentHashes(html, "script"):
+    result &= " " & hash
+  result &= "; style-src 'self' 'nonce-__CSP_NONCE__'"
   result &= "; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
 
-proc securityHeaders(includeCsp = false): ResponseHeaders =
+proc securityHeaders(): ResponseHeaders =
   result = initResponseHeaders({
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
   })
-  if includeCsp:
-    {.cast(gcsafe).}:
-      result["Content-Security-Policy"] = cspHeader
 
 proc shellQuote(value: string): string =
   "'" & value.replace("'", "'\\''") & "'"
@@ -587,7 +592,21 @@ proc parsePayload(body: string; code, language: var string): bool =
 
 proc index(ctx: Context) {.async.} =
   {.cast(gcsafe).}:
-    resp htmlResponse(indexHtml, headers = securityHeaders(includeCsp = true))
+    let nonce = randomHex(16)
+    var headers = securityHeaders()
+    headers["Content-Security-Policy"] = cspHeader.replace("__CSP_NONCE__", nonce)
+    resp htmlResponse(indexHtml.replace("__CSP_NONCE__", nonce), headers = headers)
+
+proc editorAsset(ctx: Context) {.async.} =
+  {.cast(gcsafe).}:
+    if editorJs.len == 0:
+      resp errorResponse("Not found", Http404)
+      return
+    var headers = securityHeaders()
+    headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    var response = plainTextResponse(editorJs, Http200, headers = headers)
+    response.headers["Content-Type"] = "application/javascript; charset=utf-8"
+    resp response
 
 proc health(ctx: Context) {.async.} =
   var allowed: bool
@@ -796,12 +815,19 @@ proc readPort(): Port =
 cleanupStaleSandboxes()
 initDb()
 indexHtml = readFile("public/index.html")
+if fileExists("public/editor.js"):
+  editorJs = readFile("public/editor.js")
+let editorVersion =
+  if editorJs.len > 0: ($sha256.digest(editorJs)).toLowerAscii()[0 .. 11]
+  else: "0"
+indexHtml = indexHtml.replace("__EDITOR_V__", editorVersion)
 cspHeader = buildCsp(indexHtml)
-logEvent("startup", %*{"port": readPort().int, "runtime": sandboxRuntime(), "maxConcurrent": MaxConcurrentExecutions})
+logEvent("startup", %*{"port": readPort().int, "runtime": sandboxRuntime(), "maxConcurrent": MaxConcurrentExecutions, "editorVersion": editorVersion})
 
 let settings = newSettings(address = "127.0.0.1", port = readPort(), debug = false)
 var app = newApp(settings = settings)
 app.addRoute("/", index, HttpGet)
+app.addRoute("/assets/editor.js", editorAsset, HttpGet)
 app.addRoute("/healthz", health, HttpGet)
 app.addRoute("/run", runCode, HttpPost)
 app.addRoute("/snippet", saveSnippet, HttpPost)

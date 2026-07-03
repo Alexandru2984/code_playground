@@ -77,6 +77,7 @@ var
   runtimeStatusLock: Lock
   runtimeCheckedAt: float
   runtimeStatusOk: bool
+  runsTotal: Atomic[int]
 
 initLock(execLock)
 initLock(dbLock)
@@ -105,6 +106,14 @@ proc initDb() =
       db.close()
   finally:
     release(dbLock)
+
+proc logEvent(event: string, fields: JsonNode) {.gcsafe.} =
+  # One JSON object per line on stdout; journald picks these up, so
+  # `journalctl -u nimplayground -o cat | jq` gives structured history.
+  fields["event"] = %event
+  fields["time"] = %now().utc.format("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'")
+  {.cast(gcsafe).}:
+    echo $fields
 
 proc randomHex(byteCount: int): string =
   const hex = "0123456789abcdef"
@@ -223,6 +232,8 @@ proc allowRequest(ctx: Context, bucket: string, limit: int): bool =
     result = window.len < limit
     if result:
       window.add(now)
+    else:
+      logEvent("rate_limited", %*{"bucket": bucket, "ip": clientIp(ctx)})
     if window.len == 0:
       requestWindows.del(key)
     else:
@@ -590,13 +601,22 @@ proc health(ctx: Context) {.async.} =
 
   let runtime = sandboxRuntime()
   let runtimeReady = sandboxRuntimeAvailable()
+  var active: int
+  var total: int
+  {.cast(gcsafe).}:
+    acquire(execLock)
+    active = activeExecutions
+    release(execLock)
+    total = runsTotal.load(moRelaxed)
   resp jsonResponse(%*{
     "ok": runtimeReady,
     "sandboxRuntime": runtime,
     "sandboxRuntimeReady": runtimeReady,
     "maxCodeBytes": MaxCodeBytes,
     "maxOutputBytes": MaxOutputBytes,
-    "maxConcurrentExecutions": MaxConcurrentExecutions
+    "maxConcurrentExecutions": MaxConcurrentExecutions,
+    "activeExecutions": active,
+    "totalRuns": total
   }, if runtimeReady: Http200 else: Http503, headers = securityHeaders())
 
 proc getSnippet(ctx: Context) {.async.} =
@@ -662,6 +682,8 @@ proc saveSnippet(ctx: Context) {.async.} =
         let id = randomHex(16)
         try:
           db.exec(sql"INSERT INTO snippets (id, code, language, created_at) VALUES (?, ?, ?, ?)", id, code, language, epochTime().int)
+          {.cast(gcsafe).}:
+            logEvent("snippet_saved", %*{"id": id, "language": language, "bytes": code.len, "ip": clientIp(ctx)})
           resp jsonResponse(%*{"id": id}, headers = securityHeaders())
           return
         except DbError:
@@ -682,6 +704,9 @@ proc purgeExpiredSnippets() {.gcsafe.} =
       let db = open(DbPath, "", "", "")
       try:
         db.exec(sql"DELETE FROM snippets WHERE created_at > 0 AND created_at < ?", epochTime().int - SnippetTtlDays * 24 * 60 * 60)
+        let purged = db.getValue(sql"SELECT changes()")
+        if purged != "0" and purged.len > 0:
+          logEvent("snippets_purged", %*{"count": purged.parseInt()})
       finally:
         db.close()
     finally:
@@ -717,6 +742,7 @@ proc runCode(ctx: Context) {.async.} =
     return
 
   try:
+    let startedAt = epochTime()
     let job = cast[ptr ExecJob](allocShared0(sizeof(ExecJob)))
     job.codeLen = int32(min(code.len, MaxCodeBytes))
     if job.codeLen > 0:
@@ -734,6 +760,7 @@ proc runCode(ctx: Context) {.async.} =
     joinThread(job.thread)
     let execResult = toRunResult(job.msg)
     deallocShared(job)
+    let durationMs = int((epochTime() - startedAt) * 1000)
     if execResult.exitCode == 429:
       var response = errorResponse(execResult.output, Http429)
       response.headers["Retry-After"] = "5"
@@ -741,7 +768,16 @@ proc runCode(ctx: Context) {.async.} =
     elif execResult.exitCode == 503:
       resp errorResponse(execResult.output, Http503)
     else:
-      resp jsonResponse(%*{"output": execResult.output, "exitCode": execResult.exitCode}, headers = securityHeaders())
+      {.cast(gcsafe).}:
+        discard runsTotal.fetchAdd(1, moRelaxed)
+        logEvent("run", %*{
+          "language": language,
+          "durationMs": durationMs,
+          "exitCode": execResult.exitCode,
+          "outputBytes": execResult.output.len,
+          "ip": clientIp(ctx)
+        })
+      resp jsonResponse(%*{"output": execResult.output, "exitCode": execResult.exitCode, "durationMs": durationMs}, headers = securityHeaders())
   except CatchableError:
     echo "runCode error: ", getCurrentExceptionMsg()
     resp errorResponse("Error processing request", Http500)
@@ -761,6 +797,7 @@ cleanupStaleSandboxes()
 initDb()
 indexHtml = readFile("public/index.html")
 cspHeader = buildCsp(indexHtml)
+logEvent("startup", %*{"port": readPort().int, "runtime": sandboxRuntime(), "maxConcurrent": MaxConcurrentExecutions})
 
 let settings = newSettings(address = "127.0.0.1", port = readPort(), debug = false)
 var app = newApp(settings = settings)

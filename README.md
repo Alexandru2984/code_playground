@@ -127,3 +127,7 @@ image pre-pulling, smoke-test procedure — live in
 ## License
 
 [MIT](LICENSE)
+
+## Isolated production deployment
+
+Provision `svc-nim` as a non-login system user without Docker membership. Install the built binary and public assets as root-owned files under `/opt/nimplayground`. Keep `data/` private to svc-nim and `runner-state/` root-controlled mode 0700. Install the three systemd units under `deploy/`, pre-provision all language images from the existing recipes, and enable the runner socket before starting the HTTP service. Only the socket-activated runner can use Docker; it validates the fixed language/code request, resolves each allowlisted local image to its ID and uses gVisor. On upgrades retain the previous binary and stop the HTTP service before migrating SQLite state.

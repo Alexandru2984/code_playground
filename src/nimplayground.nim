@@ -1,5 +1,6 @@
 import prologue
 import std/asyncdispatch
+import std/net
 import json
 import osproc
 import os
@@ -18,6 +19,7 @@ const
   ]
   MaxCodeBytes = 65536
   MaxOutputBytes = 65536
+  MaxBrokerMessage = (MaxCodeBytes + 1024) * 6
   MaxConcurrentExecutions = 2
   RunRequestsPerMinute = 20
   SnippetRequestsPerMinute = 20
@@ -182,7 +184,29 @@ proc sandboxUser(): string =
 proc sandboxRuntime(): string =
   getEnv("SANDBOX_RUNTIME", "runsc").strip()
 
+proc brokerRequest(request: JsonNode): JsonNode =
+  let socket = newSocket(AF_UNIX, SOCK_STREAM, IPPROTO_IP)
+  try:
+    socket.connectUnix(getEnv("SANDBOX_BROKER"))
+    socket.send($request & "\n")
+    let response = socket.recvLine(timeout = 50000, maxLength = MaxBrokerMessage)
+    if response.len == 0 or response.len >= MaxBrokerMessage:
+      raise newException(IOError, "Invalid broker response")
+    result = parseJson(response)
+  finally:
+    socket.close()
+
 proc probeSandboxRuntime(): bool =
+  if getEnv("SANDBOX_BROKER").len > 0:
+    acquire(execLock)
+    let busy = activeExecutions >= MaxConcurrentExecutions
+    release(execLock)
+    if busy:
+      return true
+    try:
+      return brokerRequest(%*{"operation": "health"}){"ok"}.getBool()
+    except CatchableError:
+      return false
   let runtime = sandboxRuntime()
   if runtime.len == 0:
     return true
@@ -468,7 +492,16 @@ proc dockerCommand(spec: SandboxSpec, execDir, containerName: string): string =
   for item in spec.env:
     args.add("-e")
     args.add(item)
-  args.add(spec.image)
+  if getEnv("NIM_PRIVILEGED_RUNNER") == "1":
+    let (id, status) = execCmdEx("docker image inspect --format '{{.Id}}' " & shellQuote(spec.image))
+    let pinned = id.strip()
+    if status != 0 or pinned.len != 71 or not pinned.startsWith("sha256:") or
+        not pinned[7 .. ^1].allCharsInSet(HexDigits):
+      raise newException(IOError, "Required sandbox image is not provisioned")
+    args.add("--pull=never")
+    args.add(pinned)
+  else:
+    args.add(spec.image)
   args.add("sh")
   args.add("-c")
   args.add(spec.command)
@@ -549,7 +582,19 @@ proc executeCode(code, language: string): RunResult {.gcsafe.} =
         setFilePermissions(execDir, {fpUserRead, fpUserWrite, fpUserExec})
         removeDir(execDir)
       except CatchableError:
-        echo "sandbox cleanup error: ", getCurrentExceptionMsg()
+        stderr.writeLine("sandbox cleanup error: ", getCurrentExceptionMsg())
+    releaseExecution()
+
+proc executeViaBroker(code, language: string): RunResult {.gcsafe.} =
+  if not tryAcquireExecution():
+    return RunResult(output: "[Error] Sandbox is busy. Try again shortly.", exitCode: 429)
+  try:
+    {.cast(gcsafe).}:
+      let response = brokerRequest(%*{"operation": "run", "language": language, "code": code})
+      result = RunResult(output: response{"output"}.getStr(), exitCode: response{"exitCode"}.getInt(1))
+  except CatchableError:
+    result = RunResult(output: "[Error] Sandbox runner unavailable.", exitCode: 503)
+  finally:
     releaseExecution()
 
 proc toMsg(r: RunResult): RunResultMsg =
@@ -567,7 +612,10 @@ proc toRunResult(m: RunResultMsg): RunResult =
 
 proc runCodeWorker(code, language: string): RunResultMsg {.gcsafe, raises: [].} =
   try:
-    result = toMsg(executeCode(code, language))
+    if getEnv("SANDBOX_BROKER").len > 0:
+      result = toMsg(executeViaBroker(code, language))
+    else:
+      result = toMsg(executeCode(code, language))
   except CatchableError:
     result = toMsg(RunResult(output: "[Error] Internal execution failure.", exitCode: 1))
 
@@ -801,6 +849,40 @@ proc runCode(ctx: Context) {.async.} =
     echo "runCode error: ", getCurrentExceptionMsg()
     resp errorResponse("Error processing request", Http500)
 
+proc serveBrokerRequest() =
+  # A systemd socket activates one process for each connection, with a global
+  # connection limit. Only these two schemas are accepted; the caller cannot
+  # select an image, host path, runtime, capabilities or Docker command.
+  try:
+    var body = ""
+    var ended = false
+    while body.len < MaxBrokerMessage and not endOfFile(stdin):
+      let ch = stdin.readChar()
+      if ch == '\n':
+        ended = true
+        break
+      body.add(ch)
+    if not ended:
+      raise newException(ValueError, "Invalid request length")
+    let request = parseJson(body)
+    if request.kind != JObject:
+      raise newException(ValueError, "Invalid request")
+    let operation = request{"operation"}.getStr()
+    if operation == "health" and request.len == 1:
+      echo $(%*{"ok": sandboxRuntimeAvailable()})
+    elif operation == "run" and request.len == 3 and
+        request.hasKey("language") and request.hasKey("code"):
+      let language = request{"language"}.getStr()
+      let code = request{"code"}.getStr()
+      if not isAllowedLanguage(language) or code.len == 0 or code.len > MaxCodeBytes:
+        raise newException(ValueError, "Invalid language or code")
+      let response = executeCode(code, language)
+      echo $(%*{"output": response.output, "exitCode": response.exitCode})
+    else:
+      raise newException(ValueError, "Unsupported request")
+  except CatchableError:
+    echo $(%*{"output": "[Error] Sandbox request failed.", "exitCode": 503})
+
 proc readPort(): Port =
   let raw = getEnv("PORT", "8888")
   var value: int
@@ -812,7 +894,11 @@ proc readPort(): Port =
     quit("PORT out of range: " & raw, 1)
   Port(value)
 
-cleanupStaleSandboxes()
+if paramCount() == 1 and paramStr(1) == "--broker":
+  serveBrokerRequest()
+  quit(0)
+if getEnv("SANDBOX_BROKER").len == 0:
+  cleanupStaleSandboxes()
 initDb()
 indexHtml = readFile("public/index.html")
 if fileExists("public/editor.js"):

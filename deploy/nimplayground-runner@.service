@@ -1,0 +1,37 @@
+[Unit]
+Description=Nim Playground constrained sandbox runner
+
+[Service]
+Type=exec
+User=root
+Group=root
+WorkingDirectory=/opt/nimplayground/runner-state
+Environment=PATH=/usr/bin:/bin
+Environment=DOCKER_HOST=unix:///run/docker.sock
+Environment=DOCKER_CONFIG=/opt/nimplayground/runner-state
+Environment=SANDBOX_RUNTIME=runsc
+Environment=SANDBOX_UID=997
+Environment=SANDBOX_GID=986
+Environment=NIM_PRIVILEGED_RUNNER=1
+ExecStart=/opt/nimplayground/nimplayground --broker
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=55s
+TimeoutStopSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/nimplayground/runner-state
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+TasksMax=32
+MemoryMax=192M

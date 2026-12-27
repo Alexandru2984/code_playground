@@ -1,0 +1,70 @@
+[Unit]
+Description=Nim Code Playground
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+User=svc-nim
+Group=svc-nim
+WorkingDirectory=/home/micu/nim
+Environment="PATH=/home/micu/.nimble/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="PORT=8888"
+Environment="SANDBOX_UID=997"
+Environment="SANDBOX_GID=986"
+Environment="SANDBOX_RUNTIME=runsc"
+ExecStart=/home/micu/nim/nimplayground
+Restart=always
+RestartSec=2
+UMask=0077
+
+# Service hardening. The app still needs AF_UNIX for Docker and AF_INET for localhost.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictNamespaces=true
+MemoryDenyWriteExecute=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectSystem=strict
+ProtectHome=false
+ReadWritePaths=/home/micu/nim
+PrivateTmp=true
+PrivateDevices=true
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=768M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target
+
+[Unit]
+Requires=nimplayground-runner.socket
+After=nimplayground-runner.socket apparmor.service
+
+[Service]
+User=svc-nim
+Group=svc-nim
+SupplementaryGroups=
+WorkingDirectory=/opt/nimplayground
+ExecStart=
+ExecStart=/opt/nimplayground/nimplayground
+Environment=PATH=/usr/bin:/bin
+Environment=SANDBOX_BROKER=/run/nimplayground-runner.sock
+ProtectHome=yes
+ReadWritePaths=
+ReadWritePaths=/opt/nimplayground/data
+InaccessiblePaths=-/run/docker.sock -/run/containerd -/run/dbus/system_bus_socket
+AppArmorProfile=vps-app-deny-container-api

@@ -9,7 +9,7 @@ import times
 import tables
 import db_connector/db_sqlite
 import std/[locks, sequtils, sysrand, base64, atomics]
-import nimcrypto/[hash, sha2]
+import nimcrypto/[hash, hmac, sha2]
 
 const
   AllowedLanguages = [
@@ -26,11 +26,15 @@ const
   SnippetReadRequestsPerMinute = 60
   HealthRequestsPerMinute = 30
   SnippetTtlDays = 30
-  MaxStoredSnippets = 20000
+  # Total snippet storage and what one snippet costs besides its code. One client
+  # holds at most 1/16 of the capacity, or 1/256 once three quarters are used.
+  DefaultSnippetCapacity = 256 * 1024 * 1024
+  SnippetOverhead = 4096
   SnippetPurgeIntervalSeconds = 3600
   RuntimeCheckCacheSeconds = 10.0
   DataRoot = "data"
   DbPath = DataRoot / "snippets.db"
+  ClientKeyPath = DataRoot / "client.key"
   SandboxRoot = "sandbox"
 
 type
@@ -81,6 +85,8 @@ var
   runtimeCheckedAt: float
   runtimeStatusOk: bool
   runsTotal: Atomic[int]
+  clientKey: string
+  snippetCapacity: int
 
 initLock(execLock)
 initLock(dbLock)
@@ -104,11 +110,26 @@ proc initDb() =
       let cols = db.getAllRows(sql"PRAGMA table_info(snippets)")
       if not cols.anyIt(it[1] == "created_at"):
         db.exec(sql"ALTER TABLE snippets ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
+      if not cols.anyIt(it[1] == "client"):
+        db.exec(sql"ALTER TABLE snippets ADD COLUMN client TEXT NOT NULL DEFAULT ''")
+        db.exec(sql"ALTER TABLE snippets ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0")
+        db.exec(sql"UPDATE snippets SET bytes = length(CAST(code AS BLOB)) + ?", SnippetOverhead)
+      db.exec(sql"CREATE INDEX IF NOT EXISTS idx_snippets_client ON snippets (client, bytes)")
       db.exec(sql"DELETE FROM snippets WHERE created_at > 0 AND created_at < ?", epochTime().int - SnippetTtlDays * 24 * 60 * 60)
     finally:
       db.close()
   finally:
     release(dbLock)
+
+proc loadClientKey(): string =
+  # Keyed hashes keep client addresses out of the snippet database.
+  if not fileExists(ClientKeyPath):
+    writeFile(ClientKeyPath, "")
+    setFilePermissions(ClientKeyPath, {fpUserRead, fpUserWrite})
+    writeFile(ClientKeyPath, cast[string](urandom(32)))
+  result = readFile(ClientKeyPath)
+  if result.len != 32:
+    quit("Invalid client key file: " & ClientKeyPath, 1)
 
 proc logEvent(event: string, fields: JsonNode) {.gcsafe.} =
   # One JSON object per line on stdout; journald picks these up, so
@@ -240,10 +261,29 @@ proc clientIp(ctx: Context): string =
     return headers["X-Real-IP", 0].strip()
   ctx.request.hostName()
 
+proc network(ip: string, prefixBytes: int): string =
+  # One IPv6 subscriber has a whole network, so a single address identifies nobody.
+  try:
+    var address = parseIpAddress(ip)
+    if address.family == IpAddressFamily.IPv4:
+      return $address
+    const mapped = [0'u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+    if address.address_v6[0 .. 11] == mapped:
+      return address.address_v6[12 .. 15].join(".")
+    for i in prefixBytes .. 15:
+      address.address_v6[i] = 0
+    $address & "/" & $(prefixBytes * 8)
+  except ValueError:
+    ip
+
+proc snippetClient(ctx: Context): string =
+  # An IPv4 address or an IPv6 /48, the most one subscriber usually gets.
+  ($sha256.hmac(clientKey, network(clientIp(ctx), 6)))[0 .. 31].toLowerAscii()
+
 proc allowRequest(ctx: Context, bucket: string, limit: int): bool =
   let now = epochTime()
   let cutoff = now - 60.0
-  let key = bucket & ":" & clientIp(ctx)
+  let key = bucket & ":" & network(clientIp(ctx), 8)
 
   acquire(rateLock)
   try:
@@ -741,14 +781,28 @@ proc saveSnippet(ctx: Context) {.async.} =
   try:
     let db = open(DbPath, "", "", "")
     try:
-      let stored = db.getValue(sql"SELECT COUNT(*) FROM snippets")
-      if stored.len > 0 and stored.parseInt() >= MaxStoredSnippets:
+      # dbLock makes the check and the insert one step for concurrent requests.
+      var client: string
+      var capacity: int
+      {.cast(gcsafe).}:
+        client = snippetClient(ctx)
+        capacity = snippetCapacity
+      let bytes = code.len + SnippetOverhead
+      let total = db.getValue(sql"SELECT COALESCE(SUM(bytes), 0) FROM snippets").parseInt() + bytes
+      if total > capacity:
         resp errorResponse("Snippet storage is full. Try again later.", Http503)
+        return
+      let held = db.getValue(sql"SELECT COALESCE(SUM(bytes), 0) FROM snippets WHERE client = ?", client).parseInt() + bytes
+      if held > (if total > capacity div 4 * 3: capacity div 256 else: capacity div 16):
+        var response = errorResponse("Your network has used its share of snippet storage. Snippets expire after 30 days.", Http429)
+        response.headers["Retry-After"] = "3600"
+        resp response
         return
       for attempt in 0 ..< 5:
         let id = randomHex(16)
         try:
-          db.exec(sql"INSERT INTO snippets (id, code, language, created_at) VALUES (?, ?, ?, ?)", id, code, language, epochTime().int)
+          db.exec(sql"INSERT INTO snippets (id, code, language, created_at, client, bytes) VALUES (?, ?, ?, ?, ?, ?)",
+            id, code, language, epochTime().int, client, bytes)
           {.cast(gcsafe).}:
             logEvent("snippet_saved", %*{"id": id, "language": language, "bytes": code.len, "ip": clientIp(ctx)})
           resp jsonResponse(%*{"id": id}, headers = securityHeaders())
@@ -900,6 +954,8 @@ if paramCount() == 1 and paramStr(1) == "--broker":
 if getEnv("SANDBOX_BROKER").len == 0:
   cleanupStaleSandboxes()
 initDb()
+clientKey = loadClientKey()
+snippetCapacity = getEnv("SNIPPET_CAPACITY_BYTES", $DefaultSnippetCapacity).parseInt()
 indexHtml = readFile("public/index.html")
 if fileExists("public/editor.js"):
   editorJs = readFile("public/editor.js")

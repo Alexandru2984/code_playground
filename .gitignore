@@ -5,6 +5,7 @@
 /nimplayground
 /nimplayground.bak.*
 /tests/test_api
+/tests/test_snippet_storage
 /nim_direct_test
 *.exe
 *.o

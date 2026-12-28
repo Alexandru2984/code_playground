@@ -24,7 +24,12 @@ jobs:
         run: nimble build -y -d:release
 
       - name: Build test suite
-        run: nim c -d:release tests/test_api.nim
+        run: |
+          nim c -d:release tests/test_api.nim
+          nim c -d:release tests/test_snippet_storage.nim
+
+      - name: Test snippet storage shares
+        run: ./tests/test_snippet_storage
 
       - name: Pull small runtime images
         run: |

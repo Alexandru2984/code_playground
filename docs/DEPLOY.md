@@ -21,9 +21,19 @@ systemd unit or an `EnvironmentFile=`):
 | `PORT` | `8888` | Listen port (binds to 127.0.0.1 only) |
 | `SANDBOX_RUNTIME` | `runsc` | Docker runtime for sandbox containers; set empty to use the daemon default (CI does this) |
 | `SANDBOX_UID` / `SANDBOX_GID` | `997` / `986` | UID/GID the sandboxed process runs as |
+| `SNIPPET_CAPACITY_BYTES` | `268435456` | Total snippet storage; each snippet costs its size plus 4 KiB |
 
 Any `.env` file at the repository root is loaded by systemd via
 `EnvironmentFile=`, not by the application itself.
+
+## Snippet storage
+
+Snippets are anonymous, so storage is shared by network: one IPv4 address or one
+IPv6 /48 holds at most 1/16 of the capacity (16 MiB). Once three quarters of the
+capacity are used, a client gets 1/256 (1 MiB), which leaves room for new
+clients until old snippets expire after 30 days. The database stores a keyed
+hash of the network; the key is `data/client.key`. If that file is lost, every
+client starts with a fresh share and nothing else changes.
 
 ## gVisor runtime
 
@@ -140,6 +150,7 @@ sudo systemctl restart nimplayground
 Runtime files are intentionally ignored by Git:
 
 - `data/snippets.db` — the only database the service reads and writes
+- `data/client.key` — key for the client hashes in that database
 - `sandbox/` — per-run scratch directories
 - local build binaries and backup binaries
 - local `.env` files

@@ -39,18 +39,32 @@ jobs:
           docker pull -q php:8.4-cli-alpine
           docker pull -q perl:5.40-slim
 
-      # SANDBOX_RUNTIME is set empty: CI has no gVisor, so containers run on
-      # plain runc. TEST_FAST skips the gVisor assertion and the languages
-      # whose images are too large to pull on every CI run.
-      - name: Start server
+      # The same version and runtime arguments as in production, see docs/DEPLOY.md.
+      - name: Install gVisor
+        env:
+          GVISOR: "20261221.0"
+          SHA512: d0c91b4fc45192c864f18097fbe455f475c7841c361fa1509686769693525e5eb4f3d30e1ddebc2fa3bd49aca3b9ef954c2459c108c12a290df95ba237db116f
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/gvisor.tar.zstd" "https://storage.googleapis.com/gvisor/releases/release/$GVISOR/x86_64/gvisor.tar.zstd"
+          echo "$SHA512  $RUNNER_TEMP/gvisor.tar.zstd" | sha512sum --check --quiet
+          sudo mkdir -p /usr/local/lib/gvisor
+          sudo tar --zstd -xf "$RUNNER_TEMP/gvisor.tar.zstd" -C /usr/local/lib/gvisor
+          sudo /usr/local/lib/gvisor/runsc install -- --network=none
+          sudo systemctl reload docker
+          docker run --rm --runtime runsc --network none --read-only python:3.13-alpine grep -i gvisor /proc/version
+
+      # Once on gVisor, as in production, and once on plain runc, so that the
+      # limits which Docker itself sets are also proven without gVisor.
+      # TEST_FAST skips the languages whose images are too large for every run.
+      - name: Test the sandbox on gVisor
+        run: |
+          PORT=8891 ./nimplayground &
+          curl -sf --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8891/healthz
+          BASE_URL=http://127.0.0.1:8891 TEST_FAST=1 TEST_GVISOR=1 ./tests/test_api
+          kill %1
+
+      - name: Test the sandbox on runc
         run: |
           PORT=8890 SANDBOX_RUNTIME= ./nimplayground &
-          for i in $(seq 1 30); do
-            curl -sf http://127.0.0.1:8890/healthz > /dev/null && exit 0
-            sleep 1
-          done
-          echo "server did not become healthy" >&2
-          exit 1
-
-      - name: Run tests
-        run: BASE_URL=http://127.0.0.1:8890 TEST_FAST=1 ./tests/test_api
+          curl -sf --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8890/healthz
+          BASE_URL=http://127.0.0.1:8890 TEST_FAST=1 ./tests/test_api

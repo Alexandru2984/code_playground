@@ -98,9 +98,9 @@ BASE_URL=http://127.0.0.1:8890 ./tests/test_api
 `BASE_URL` has no default, because the tests run code and store snippets. Do not
 point it at a live server.
 
-`TEST_FAST=1` skips the tests that need gVisor or multi-hundred-MB images;
-that is what CI runs on every push, executing real code in real containers
-against plain runc.
+`TEST_FAST=1` skips the tests that need gVisor or multi-hundred-MB images, and
+`TEST_GVISOR=1` brings the gVisor tests back. CI runs the fast suite on every
+push, first on gVisor and then on plain runc.
 
 The editor bundle (`public/editor.js`) is built from `frontend/` — no Node
 required on the host:

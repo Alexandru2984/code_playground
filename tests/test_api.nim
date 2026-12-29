@@ -7,7 +7,9 @@ import strutils
 
 # TEST_FAST skips tests that need multi-hundred-MB images or the gVisor
 # runtime, so the suite can run in CI against a plain Docker daemon.
+# TEST_GVISOR=1 brings the gVisor test back for a server that uses runsc.
 let fastMode = getEnv("TEST_FAST", "").len > 0
+let gvisorMode = not fastMode or getEnv("TEST_GVISOR", "") == "1"
 
 # There is no default: the tests run code and store snippets, and the usual port may belong to a live server.
 let baseUrl = getEnv("BASE_URL")
@@ -191,8 +193,24 @@ suite "Code Playground - Security & Execution Tests":
     check output.contains("ROOT_READ_ONLY")
     check not output.contains("ROOT_WRITABLE")
 
+  test "POST /run executes code on the gVisor kernel":
+    if not gvisorMode:
+      skip()
+    else:
+      let health = client.request(baseUrl & "/healthz", HttpGet)
+      check health.code == Http200
+      check parseJson(health.body){"sandboxRuntime"}.getStr() == "runsc"
+      let body = %*{
+        "code": "print(open('/proc/version').read())",
+        "language": "python"
+      }
+      client.headers = newHttpHeaders({"Content-Type": "application/json"})
+      let res = client.request(baseUrl & "/run", HttpPost, body = $body)
+      check res.code == Http200
+      check parseJson(res.body){"output"}.getStr().toLowerAscii().contains("gvisor")
+
   test "POST /run containers use runsc and hardened Docker options":
-    if fastMode:
+    if not gvisorMode:
       skip()
     else:
       let body = """{"code":"import time\ntime.sleep(5)\nprint('runtime-visible')","language":"python"}"""

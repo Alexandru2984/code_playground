@@ -1,7 +1,9 @@
 # Deployment Runbook
 
 Production runs on a single VPS: systemd service `nimplayground`, exposed
-through Nginx and Cloudflare at nim.micutu.com.
+through Nginx and Cloudflare at nim.micutu.com. It runs as `svc-nim` from the
+root-owned `/opt/nimplayground`, not from a checkout. A restart alone therefore
+never publishes a new build.
 
 ## Service management
 
@@ -122,9 +124,6 @@ on the HTTPS vhost.
 
 ## Deploying a new build
 
-After changing `public/index.html` or `public/editor.js`, restart the service
-so it re-reads the files and recomputes the CSP hashes and asset version.
-
 Before restarting production, smoke-test the new binary on a temporary port
 from a scratch directory (so production `data/` and `sandbox/` stay untouched):
 
@@ -138,12 +137,20 @@ curl -sS -X POST http://127.0.0.1:8898/run \
   --data '{"code":"print(\"hello runsc\")","language":"python"}'
 ```
 
-Back up the previous binary as `nimplayground.bak.<UTC timestamp>Z` (the
-pattern is gitignored) before overwriting, then:
+Install the tested files, keep the previous binary, restart and check. The
+service reads the page and the editor bundle at startup, so a change to
+`public/` needs the restart too:
 
 ```sh
+sudo cp -p /opt/nimplayground/nimplayground /opt/nimplayground/nimplayground.previous
+sudo install -o root -g root -m 0755 nimplayground /opt/nimplayground/nimplayground.new
+sudo mv /opt/nimplayground/nimplayground.new /opt/nimplayground/nimplayground
+sudo install -o root -g root -m 0644 public/index.html public/editor.js /opt/nimplayground/public/
 sudo systemctl restart nimplayground
+curl -fsS http://127.0.0.1:8888/healthz
 ```
+
+To roll back, move `nimplayground.previous` back and restart.
 
 ## Runtime state
 

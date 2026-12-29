@@ -47,6 +47,8 @@ export function create(parent, options = {}) {
     indentUnit.of("    "),
     oneDark,
     langComp.of(langExtension(language)),
+    // Tab indents, so a keyboard user has to be told how to get out.
+    EditorView.contentAttributes.of({ "aria-label": "Code. Tab indents; press Escape, then Tab, to leave the editor." }),
     EditorView.updateListener.of((update) => {
       if (update.docChanged && onChange) onChange();
     })

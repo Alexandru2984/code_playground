@@ -9,10 +9,14 @@ import strutils
 # runtime, so the suite can run in CI against a plain Docker daemon.
 let fastMode = getEnv("TEST_FAST", "").len > 0
 
+# There is no default: the tests run code and store snippets, and the usual port may belong to a live server.
+let baseUrl = getEnv("BASE_URL")
+if baseUrl.len == 0:
+  quit("Set BASE_URL to the test server, for example http://127.0.0.1:8890")
+
 suite "Code Playground - Security & Execution Tests":
   setup:
     let client = newHttpClient()
-    let baseUrl = getEnv("BASE_URL", "http://127.0.0.1:8888")
 
   test "GET / returns HTML frontend":
     let res = client.request(baseUrl & "/", HttpGet)

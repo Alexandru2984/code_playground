@@ -91,8 +91,12 @@ properties — outbound network blocked, root filesystem read-only, gVisor
 runtime active (via `docker inspect`), containers cleaned up:
 
 ```sh
-BASE_URL=http://127.0.0.1:8888 ./tests/test_api
+PORT=8890 ./nimplayground &
+BASE_URL=http://127.0.0.1:8890 ./tests/test_api
 ```
+
+`BASE_URL` has no default, because the tests run code and store snippets. Do not
+point it at a live server.
 
 `TEST_FAST=1` skips the tests that need gVisor or multi-hundred-MB images;
 that is what CI runs on every push, executing real code in real containers

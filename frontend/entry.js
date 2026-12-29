@@ -48,7 +48,9 @@ export function create(parent, options = {}) {
     oneDark,
     langComp.of(langExtension(language)),
     // Tab indents, so a keyboard user has to be told how to get out.
-    EditorView.contentAttributes.of({ "aria-label": "Code. Tab indents; press Escape, then Tab, to leave the editor." }),
+    // The tabindex adds no stop: the text is already editable. It tells tools that check the page
+    // that the scrolling area around it can be reached.
+    EditorView.contentAttributes.of({ tabindex: "0", "aria-label": "Code. Tab indents; press Escape, then Tab, to leave the editor." }),
     EditorView.updateListener.of((update) => {
       if (update.docChanged && onChange) onChange();
     })
